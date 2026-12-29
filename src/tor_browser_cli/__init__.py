@@ -1,3 +1,3 @@
-"""Minimal CLI + persistent daemon controlling stock Tor Browser for AI agents (Pi, etc.)."""
+"""Minimal CLI + persistent WebDriver BiDi daemon controlling stock Tor Browser for AI agents."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

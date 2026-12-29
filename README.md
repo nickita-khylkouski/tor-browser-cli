@@ -1,30 +1,33 @@
 # tor-browser-cli
 
-Minimal CLI + persistent Unix-socket daemon that lets AI coding agents (**Pi**, Claude Code, Codex, etc.) control a **live, visible stock Tor Browser window**, modeled on [`vercel-labs/agent-browser`](https://github.com/vercel-labs/agent-browser).
+Minimal CLI + persistent **WebDriver BiDi** daemon that lets AI agents (**Pi**, Claude Code, Codex, etc.) control a **live, visible stock Tor Browser window**—combining the best engineering patterns from `browser-use/ax.py`, `vercel-labs/agent-browser`, `microsoft/playwright-mcp`, and `tor-browser-mcp` with a single Python dependency (`selenium`).
 
 ## Architecture
 
 ```text
-Agent (Pi / Claude / Codex)  ──bash + read──▶  tor-browser CLI
-                                                    │ Unix socket (~/.tor-browser-agent/daemon.sock)
+Agent (Pi / Claude / Codex)  ──bash + read──▶  tor-browser CLI (--session)
+                                                    │ Unix socket (0600, lock-free ping)
                                                     ▼
                                              tor-browser-daemon
-                                               ├── Bundled tor daemon (IsolateSOCKSAuth + ControlPort)
-                                               └── Stock Tor Browser GUI via geckodriver (Marionette)
+                                               ├── Bundled tor daemon (IsolateSOCKSAuth + ControlPort HS_DESC/GeoIP + warm cache)
+                                               ├── Fast Tor-only stdlib socks5h:// fetch (no GUI needed)
+                                               └── Stock Tor Browser GUI via WebDriver BiDi (zero DOM mutation)
 ```
 
-- **Real stock Tor Browser GUI** (not Chromium with a proxy flag): preserves Tor Browser's fingerprint, letterboxing, remote DNS (`socks_remote_dns`), WebRTC disabled, and native `.onion` resolution.
-- **Zero port conflicts:** launches Tor Browser's bundled `tor` binary on dedicated local ports with an ephemeral data directory, so it never collides with a manually opened Tor Browser.
-- **Persistent session:** first command auto-starts Tor + visible Tor Browser; subsequent `snapshot` / `click` / `fill` / `screenshot` calls run against the live window in milliseconds.
-- **Compact refs + vision:** `snapshot` emits short `@e1`, `@e2`, … handles (with an HTML fallback if JS is disabled); `screenshot` writes a PNG path that multimodal agents can view directly with their `read` tool.
+### What's Under the Hood (v0.2)
+- **Native WebDriver BiDi (`enable_bidi=True`):** In-memory `(contextId, sharedId)` monotonic sticky refs (`@e1`, `@e2`, …) across nested iframes and open Shadow DOM—**zero DOM mutation**, works even when page JS is disabled (`sandbox="tor-agent"`).
+- **Interleaved reading-order snapshots (`browser-use/ax.py` format):** Unified stream of `##` headings, visible text, and inline `@eN` controls with real ARIA/form states (`checked`/`unchecked`, `expanded`, `disabled`, collapsed `<select>` options, hidden `<input type=file>`), `*@eN` new-element diff markers, modal auto-scoping, and **80/20 head+tail truncation**.
+- **Actionability + DOM settle:** Pre-click `checkVisibility` + `elementFromPoint` occlusion checks with automatic center-scroll retry and named blocker errors (`Target covered by <div#banner>`), `MutationObserver` + BiDi network settle returning `navigated to ...` / `page changed` / `no change`, and BiDi dialog gating (auto-accepts `alert`/`beforeunload`, never freezes Marionette on `confirm`/`prompt`).
+- **Real Tor Browser hygiene:** Clones stock `profile.default`, wires `TOR_CONTROL_COOKIE_AUTH_FILE` cleanly (zero cookie warnings, zero `TOR_TRANSPROXY` bug), persists Tor consensus cache for 2–5s warm restarts, inspects live circuits + GeoIP countries + `HS_DESC` failures (`NOT_FOUND` vs slow PoW), and auto-recovers if the window is closed manually.
+- **Two-lane race-free daemon:** Lock-free `<1ms` `ping`, `flock` startup mutex, atomic `.tmp`→`.sock` publish, HTTP-smuggling guard, rotating 1 MB logs, and multi-session isolation (`--session`).
 
-## Prerequisites (macOS)
+## Prerequisites (macOS & Linux)
 
-1. **Tor Browser** in `/Applications/Tor Browser.app` (or set `TOR_BROWSER_APP`):
+1. **Tor Browser** (`/Applications/Tor Browser.app` on macOS, or standard Linux paths / `TOR_BROWSER_DIR`):
    ```bash
    brew install --cask tor-browser
    ```
-2. **`geckodriver`** in `PATH` (or `~/.local/bin/geckodriver`):
+2. **`geckodriver`** in `PATH` or `~/.local/bin/geckodriver`:
    ```bash
    brew install geckodriver
    ```
@@ -39,14 +42,6 @@ Agent (Pi / Claude / Codex)  ──bash + read──▶  tor-browser CLI
 uv tool install git+https://github.com/nickita-khylkouski/tor-browser-cli.git
 ```
 
-Or editable from a local clone:
-
-```bash
-git clone https://github.com/nickita-khylkouski/tor-browser-cli.git
-cd tor-browser-cli
-uv tool install --editable .
-```
-
 ### Install the Pi Skill
 
 ```bash
@@ -54,37 +49,37 @@ mkdir -p ~/.pi/agent/skills/tor-browser
 cp skills/tor-browser/SKILL.md ~/.pi/agent/skills/tor-browser/SKILL.md
 ```
 
-If using a multimodal OpenAI-compatible model in `~/.pi/agent/models.json`, make sure `"input": ["text", "image"]` is set so Pi passes screenshots directly to the model when it calls `read`.
-
 ## Usage
 
 ```bash
+# Fast Tor-only read (no browser window launched)
+tor-browser fetch http://2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion
+tor-browser circuit
+
+# Live visible Tor Browser GUI
 tor-browser open https://check.torproject.org
 tor-browser open http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion
 
-tor-browser snapshot                  # interactive @e1..@eN refs + visible text
-tor-browser snapshot -i               # interactive elements only
-tor-browser screenshot                # saves /tmp/tor-browser-agent/latest.png
+tor-browser snapshot                      # interleaved reading order + sticky @eN + *@eN diff
+tor-browser snapshot -i --viewport        # interactive elements currently on screen
+tor-browser screenshot --annotate         # PNG with @eN labels overlaid
 
 tor-browser fill @e29 "tor onion" --submit
-tor-browser click @e3                 # click by ref
-tor-browser click --xy 420 310        # click by viewport coordinates
-tor-browser select @e4 "Option"
-tor-browser press Enter
+tor-browser wait --text "Onion Services" --text "Error"
+tor-browser click @e3                     # occlusion-checked BiDi click (--force to override)
+tor-browser hover @e4
+tor-browser select @e5 "Option"
+tor-browser upload @e7 ./file.txt
+tor-browser press Meta+a
 tor-browser scroll down
-tor-browser back
+tor-browser dialog accept                 # handle open confirm/prompt
 
-tor-browser tabs
-tor-browser new-tab <url>
-tor-browser tab 0
-tor-browser close-tab
-
-tor-browser new-circuit               # Tor ControlPort SIGNAL NEWNYM
-tor-browser status
-tor-browser close                     # cleanly stops Tor Browser + tor daemon
+tor-browser tabs | new-tab <url> | tab 0 | close-tab
+tor-browser new-circuit --clear           # full New Identity (cookies/storage + fresh circuits)
+tor-browser close
 ```
 
-Pass `--json` before any subcommand for machine-readable output, or `--headless` on `start`/`open` to run without a visible window.
+Pass `--session <name>` for isolated parallel sessions, `--json` for machine output, or `--headless` for headless runs.
 
 ## License
 
