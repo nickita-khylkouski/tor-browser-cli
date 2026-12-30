@@ -229,6 +229,14 @@ def _format_human(cmd: str, res: dict[str, Any]) -> str:
             ]
         )
 
+    if cmd == "eval":
+        if res.get("undefined"):
+            return str(res.get("message") or "undefined")
+        val = res.get("result")
+        if val is None:
+            return "null"
+        return json.dumps(val, ensure_ascii=False, indent=2) if isinstance(val, (dict, list)) else str(val)
+
     parts = []
     if res.get("message"):
         parts.append(str(res["message"]))

@@ -462,12 +462,25 @@ class TorBrowserController:
             return res
 
         after_probe = settled.get("probe")
-        after_handles = drv.window_handles
+        after_handles = list(drv.window_handles)
+        new_handles = [h for h in after_handles if h not in before_handles]
+        new_tab_idx: int | None = None
+        active_tab_idx: int | None = None
 
         outcome = "page changed"
-        if len(after_handles) > len(before_handles):
-            new_idx = len(after_handles) - 1
-            outcome = f"opened new tab [{new_idx}]"
+        if new_handles:
+            new_tab_idx = after_handles.index(new_handles[-1])
+            try:
+                active_tab_idx = after_handles.index(drv.current_window_handle)
+            except ValueError:
+                active_tab_idx = 0
+            if active_tab_idx != new_tab_idx:
+                outcome = (
+                    f"opened new tab [{new_tab_idx}] "
+                    f"(still on tab [{active_tab_idx}]; run `tor-browser tab {new_tab_idx}` to switch)"
+                )
+            else:
+                outcome = f"opened new tab [{new_tab_idx}]"
         elif before_probe and after_probe:
             if after_probe.get("doc") != before_probe.get("doc") or after_probe.get("url") != before_probe.get("url"):
                 outcome = f'navigated to {after_probe.get("url", drv.current_url)}'
@@ -481,6 +494,9 @@ class TorBrowserController:
             "url": (after_probe or {}).get("url") or drv.current_url,
             "title": (after_probe or {}).get("title") or drv.title,
         }
+        if new_tab_idx is not None:
+            res["new_tab"] = new_tab_idx
+            res["active_tab"] = active_tab_idx
         if dlgs:
             res["dialogs"] = dlgs
         if errs:
@@ -1238,17 +1254,30 @@ class TorBrowserController:
 
     def eval_js(self, expr: str) -> dict[str, Any]:
         self._check_dialog_gate()
-        # Try as expression first; fall back to function body if it uses `return` (Browser Use pattern)
+        # Try as expression first; fall back to function body if it uses statements/return
+        used_body = False
         try:
             raw = _extract_remote_val(
-                self._call_fn(f"function(){{ const __r = ({expr}); return JSON.stringify(__r === undefined ? null : __r); }}")
+                self._call_fn(
+                    f"function(){{ const __r = ({expr}); return __r === undefined ? '__TB_UNDEFINED__' : JSON.stringify(__r); }}"
+                )
             )
         except Exception:
+            used_body = True
             raw = _extract_remote_val(
-                self._call_fn(f"function(){{ const __r = (function(){{ {expr} }})(); return JSON.stringify(__r === undefined ? null : __r); }}")
+                self._call_fn(
+                    f"function(){{ const __r = (function(){{ {expr} }})(); return __r === undefined ? '__TB_UNDEFINED__' : JSON.stringify(__r); }}"
+                )
             )
+        if raw == "__TB_UNDEFINED__":
+            msg = (
+                "undefined (statement body had no `return`; add `return ...` or pass an expression)"
+                if used_body
+                else "undefined"
+            )
+            return {"ok": True, "result": None, "undefined": True, "message": msg}
         val = json.loads(raw) if isinstance(raw, str) else raw
-        return {"ok": True, "result": val}
+        return {"ok": True, "result": val, "undefined": False}
 
     def back(self) -> dict[str, Any]:
         self._check_dialog_gate()
