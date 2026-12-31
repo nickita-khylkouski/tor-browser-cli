@@ -264,6 +264,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--session", default=os.environ.get("TOR_BROWSER_SESSION", "default"), help="Isolated session name")
     p.add_argument("--json", action="store_true", dest="as_json", help="Output raw JSON")
     p.add_argument("--headless", action="store_true", help="Launch headless if starting a new daemon")
+    p.add_argument("--pace", type=float, help="Minimum seconds between browser navigations in this session; 0 disables")
+    p.add_argument("--site-config", type=Path, help="JSON mapping hosts to block_title/block_text patterns")
     sub = p.add_subparsers(dest="command", required=True)
 
     s_start = sub.add_parser("start", help="Start Tor + visible Tor Browser window")
@@ -279,11 +281,13 @@ def build_parser() -> argparse.ArgumentParser:
     s_snap.add_argument("-s", "--selector", default=None, help="Scope snapshot to a CSS selector")
     s_snap.add_argument("--viewport", action="store_true", help="Only elements currently in the viewport")
     s_snap.add_argument("--max-chars", type=int, default=6000, help="Max output characters (80/20 truncation)")
+    s_snap.add_argument("--structured", action="store_true", help="Include untruncated element text, title, href and bounds in JSON output")
 
     s_shot = sub.add_parser("screenshot", help="Save PNG screenshot and print its path")
     s_shot.add_argument("path", nargs="?", default=None, help="Output PNG path")
     s_shot.add_argument("--full", action="store_true", help="Capture full page")
     s_shot.add_argument("--annotate", action="store_true", help="Overlay @eN ref labels on the screenshot")
+    s_shot.add_argument("--region", nargs=4, type=float, metavar=("X", "Y", "W", "H"), help="Crop in viewport CSS pixels")
 
     s_click = sub.add_parser("click", help="Click element ref (@e3) or viewport coordinates (--xy X Y)")
     s_click.add_argument("ref", nargs="?", default=None, help="Element ref (@e3)")
@@ -298,6 +302,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_fill.add_argument("text", help="Text or option value/label")
     s_fill.add_argument("--submit", action="store_true", help="Press Enter after typing")
     s_fill.add_argument("--no-clear", action="store_true", help="Append instead of clearing first")
+    s_fill.add_argument("--button", help="Click this submit button ref after filling")
 
     s_sel = sub.add_parser("select", help="Select option on <select> element (@e4)")
     s_sel.add_argument("ref", help="Element ref")
@@ -328,6 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s_eval = sub.add_parser("eval", help="Evaluate JS expression in isolated BiDi sandbox")
     s_eval.add_argument("expr", help="JS expression or statements")
+    s_eval.add_argument("--retry-safe", action="store_true", help="Retry once on SyntaxError; only for read-only expressions")
 
     s_fetch = sub.add_parser("fetch", help="Fast Tor-only HTTP(S) fetch over socks5h:// (no browser needed)")
     s_fetch.add_argument("url", help="URL to fetch")
@@ -337,11 +343,24 @@ def build_parser() -> argparse.ArgumentParser:
     s_fetch.add_argument("--raw", action="store_true", help="Return raw response body without HTML stripping")
     s_fetch.add_argument("--max-chars", type=int, default=8000, help="Max text characters")
     s_fetch.add_argument("--timeout", type=float, default=45.0, help="Socket timeout in seconds")
+    s_fetch.add_argument("--session", action="store_true", dest="browser_session", help="Send same-origin cookies from the visible browser")
 
     sub.add_parser("circuit", help="Show active Tor circuits, exit IPs, countries, and recent HS_DESC events")
 
     s_nc = sub.add_parser("new-circuit", help="Rotate Tor circuit (SIGNAL NEWNYM)")
     s_nc.add_argument("--clear", action="store_true", help="Full New Identity: also wipe cookies/storage & close old circuits")
+    s_cookies = sub.add_parser("cookies", help="Save or restore browser cookies for the current origin")
+    s_cookies.add_argument("action", choices=["save", "restore"])
+    s_cookies.add_argument("path", type=Path)
+    s_challenge = sub.add_parser("challenge", help="Detect or solve a visible image challenge")
+    s_challenge.add_argument("action", choices=["detect", "solve"])
+    s_challenge.add_argument("--mode", choices=["auto", "six", "text", "click"], default="auto")
+    s_challenge.add_argument("--input-selector", help="CSS selector for answer input(s)")
+    s_challenge.add_argument("--image-selector", help="CSS selector for challenge image or canvas")
+    s_challenge.add_argument("--region", nargs=4, type=float, metavar=("X", "Y", "W", "H"))
+    s_challenge.add_argument("--submit-selector", help="CSS selector to click after filling")
+    s_challenge.add_argument("--model", default=os.environ.get("TOR_BROWSER_VISION_MODEL", "gpt-6.3-astra"))
+    s_challenge.add_argument("--key-file", type=Path, help="Private file containing OpenAI API key")
 
     sub.add_parser("back", help="Navigate back")
     sub.add_parser("forward", help="Navigate forward")
@@ -353,7 +372,9 @@ def build_parser() -> argparse.ArgumentParser:
     s_tab.add_argument("index", type=int)
     s_ct = sub.add_parser("close-tab", help="Close current or indexed tab")
     s_ct.add_argument("index", nargs="?", type=int, default=None)
-    sub.add_parser("status", help="Show session, Tor, and browser status")
+    s_status = sub.add_parser("status", help="Show session, Tor, and browser status")
+    s_status.add_argument("--expect-title", help="Require this substring in the current title")
+    s_status.add_argument("--expect-url", help="Require this substring in the current URL")
     sub.add_parser("close", help="Shut down Tor Browser and Tor daemon cleanly")
     return p
 
@@ -381,7 +402,8 @@ def main(argv: list[str] | None = None) -> None:
 
     if cmd == "status" and not _ping_daemon(paths["sock"]):
         res = {
-            "ok": True,
+            "ok": not (args.expect_title or args.expect_url),
+            "error": "Browser is not running" if (args.expect_title or args.expect_url) else None,
             "session": session,
             "running": False,
             "tor_running": False,
@@ -393,6 +415,8 @@ def main(argv: list[str] | None = None) -> None:
             "tab_count": 0,
         }
         print(json.dumps(res, indent=2) if args.as_json else _format_human("status", res))
+        if not res["ok"]:
+            sys.exit(1)
         return
 
     if cmd == "wait" and args.seconds is not None and not (args.texts or args.selector or args.url_substr or args.load):
@@ -416,16 +440,19 @@ def main(argv: list[str] | None = None) -> None:
         payload = {"cmd": "open", "url": args.url, "timeout": args.timeout}
         fmt_cmd = "open"
     elif cmd == "snapshot":
+        if args.structured and not args.as_json:
+            parser.error("snapshot --structured requires global --json")
         payload = {
             "cmd": "snapshot",
             "interactive_only": args.interactive,
             "selector": args.selector,
             "viewport_only": args.viewport,
             "max_chars": args.max_chars,
+            "structured": args.structured,
         }
         fmt_cmd = "snapshot"
     elif cmd == "screenshot":
-        payload = {"cmd": "screenshot", "path": args.path, "full_page": args.full, "annotate": args.annotate}
+        payload = {"cmd": "screenshot", "path": args.path, "full_page": args.full, "annotate": args.annotate, "region": args.region}
         fmt_cmd = "screenshot"
     elif cmd == "click":
         if args.xy:
@@ -445,6 +472,7 @@ def main(argv: list[str] | None = None) -> None:
             "text": args.text,
             "submit": args.submit,
             "clear": not args.no_clear,
+            "button": args.button,
         }
         fmt_cmd = "fill"
     elif cmd == "select":
@@ -474,7 +502,7 @@ def main(argv: list[str] | None = None) -> None:
         payload = {"cmd": "dialog", "action": args.action, "text": args.text}
         fmt_cmd = "dialog"
     elif cmd == "eval":
-        payload = {"cmd": "eval", "expr": args.expr}
+        payload = {"cmd": "eval", "expr": args.expr, "retry_safe": args.retry_safe}
         fmt_cmd = "eval"
     elif cmd == "fetch":
         payload = {
@@ -486,11 +514,23 @@ def main(argv: list[str] | None = None) -> None:
             "raw": args.raw,
             "max_chars": args.max_chars,
             "timeout": args.timeout,
+            "browser_session": args.browser_session,
         }
         fmt_cmd = "fetch"
     elif cmd in ("circuit", "back", "forward", "reload", "tabs", "status"):
         payload = {"cmd": cmd}
+        if cmd == "status":
+            payload.update(expect_title=args.expect_title, expect_url=args.expect_url)
         fmt_cmd = cmd
+    elif cmd == "cookies":
+        payload = {"cmd": "cookies", "action": args.action, "path": str(args.path)}
+        fmt_cmd = "cookies"
+    elif cmd == "challenge":
+        payload = {"cmd": "challenge", "action": args.action, "mode": args.mode,
+                   "input_selector": args.input_selector, "image_selector": args.image_selector,
+                   "region": args.region, "submit_selector": args.submit_selector,
+                   "model": args.model, "key_file": str(args.key_file) if args.key_file else None}
+        fmt_cmd = "challenge"
     elif cmd == "new-circuit":
         payload = {"cmd": "new_circuit", "clear_state": args.clear}
         fmt_cmd = "new_circuit"
@@ -507,6 +547,18 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(f"Unknown command: {cmd}")
         return
 
+    if args.pace is not None and args.pace < 0:
+        parser.error("--pace must be nonnegative")
+    if args.pace is not None:
+        payload["pace"] = args.pace
+    if args.site_config:
+        try:
+            config = json.loads(args.site_config.read_text())
+            if not isinstance(config, dict):
+                raise ValueError("site config must be a JSON object")
+            payload["site_config"] = config
+        except (OSError, ValueError) as exc:
+            parser.error(f"invalid --site-config: {exc}")
     try:
         res = _send_raw(sock_path, payload, timeout=180.0)
     except Exception as e:
