@@ -639,6 +639,8 @@ class TorController:
         max_chars: int = 8000,
         max_bytes: int = 2_000_000,
         timeout: float = 45.0,
+        allowed_origin: str | None = None,
+        browser_session: bool = False,
     ) -> dict[str, Any]:
         """Fast Tor-only HTTP(S) fetch over socks5h:// with IsolateSOCKSAuth and manual redirect guard."""
         if new_circuit:
@@ -647,8 +649,8 @@ class TorController:
         if not current.startswith(("http://", "https://")):
             current = ("http://" if ".onion" in current else "https://") + current
 
-        socks_user = f"fetch-{self.session_name}-{self._fetch_epoch}"
-        socks_pass = str(self._fetch_epoch)
+        socks_user = None if browser_session else f"fetch-{self.session_name}-{self._fetch_epoch}"
+        socks_pass = None if browser_session else str(self._fetch_epoch)
         req_headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; rv:140.0) Gecko/20100101 Firefox/140.0",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -668,6 +670,8 @@ class TorController:
             parsed = urllib.parse.urlparse(current)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 raise ValueError(f"Blocked non-http(s) URL: {current}")
+            if allowed_origin and f"{parsed.scheme}://{parsed.netloc}" != allowed_origin:
+                raise ValueError("Session fetch redirected outside the browser origin")
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
             path = parsed.path or "/"
             if parsed.query:

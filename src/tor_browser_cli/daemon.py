@@ -49,9 +49,10 @@ def _setup_logging(log_path: Path) -> logging.Logger:
 
 
 def _dispatch(ctrl: TorBrowserController, req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    ctrl.configure(pace=float(req["pace"]) if "pace" in req else None, site_config=req.get("site_config"))
     cmd = req.get("cmd")
     if cmd == "status":
-        return ctrl.status(), False
+        return ctrl.status(expect_title=req.get("expect_title"), expect_url=req.get("expect_url")), False
     if cmd == "start_browser":
         ctrl.start()
         return ctrl.status(), False
@@ -67,6 +68,7 @@ def _dispatch(ctrl: TorBrowserController, req: dict[str, Any]) -> tuple[dict[str
             raw=bool(req.get("raw", False)),
             max_chars=int(req.get("max_chars", 8000)),
             timeout=float(req.get("timeout", 45.0)),
+            browser_session=bool(req.get("browser_session", False)),
         ), False
     if cmd == "open":
         return ctrl.open(req["url"], timeout=int(req.get("timeout", 90))), False
@@ -76,12 +78,14 @@ def _dispatch(ctrl: TorBrowserController, req: dict[str, Any]) -> tuple[dict[str
             max_chars=int(req.get("max_chars", 6000)),
             selector=req.get("selector"),
             viewport_only=bool(req.get("viewport_only", False)),
+            structured=bool(req.get("structured", False)),
         ), False
     if cmd == "screenshot":
         return ctrl.screenshot(
             path=req.get("path"),
             full_page=bool(req.get("full_page", False)),
             annotate=bool(req.get("annotate", False)),
+            region=req.get("region"),
         ), False
     if cmd == "click":
         return ctrl.click(
@@ -98,6 +102,7 @@ def _dispatch(ctrl: TorBrowserController, req: dict[str, Any]) -> tuple[dict[str
             text=req["text"],
             submit=bool(req.get("submit", False)),
             clear=bool(req.get("clear", True)),
+            button=req.get("button"),
         ), False
     if cmd == "select":
         return ctrl.select(ref=req["ref"], value=req["value"]), False
@@ -119,7 +124,7 @@ def _dispatch(ctrl: TorBrowserController, req: dict[str, Any]) -> tuple[dict[str
     if cmd == "dialog":
         return ctrl.dialog(action=req["action"], text=req.get("text")), False
     if cmd == "eval":
-        return ctrl.eval_js(expr=req["expr"]), False
+        return ctrl.eval_js(expr=req["expr"], retry_safe=bool(req.get("retry_safe", False))), False
     if cmd == "back":
         return ctrl.back(), False
     if cmd == "forward":
@@ -136,6 +141,11 @@ def _dispatch(ctrl: TorBrowserController, req: dict[str, Any]) -> tuple[dict[str
         return ctrl.close_tab(index=req.get("index")), False
     if cmd == "new_circuit":
         return ctrl.new_circuit(clear_state=bool(req.get("clear_state", False))), False
+    if cmd == "cookies":
+        return ctrl.cookies(action=req["action"], path=req["path"]), False
+    if cmd == "challenge":
+        from .challenge import run_challenge
+        return run_challenge(ctrl, **{k: req.get(k) for k in ("action", "mode", "input_selector", "image_selector", "region", "submit_selector", "model", "key_file")}), False
     if cmd == "close":
         return {"ok": True, "message": "Tor Browser closed cleanly."}, True
     return {"ok": False, "error": f"Unknown command: {cmd}"}, False

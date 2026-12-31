@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import warnings
+from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 
@@ -159,6 +160,9 @@ class TorBrowserController:
         self._prev_snapshot_refs: set[str] = set()
         self._last_snapshot_url: str = ""
         self._block_hinted_hosts: set[str] = set()
+        self._site_config: dict[str, Any] = {}
+        self._pace_seconds = 0.0
+        self._last_navigation = 0.0
 
         # BiDi live event state
         self._ev_lock = threading.Lock()
@@ -167,6 +171,36 @@ class TorBrowserController:
         self._pending_dialog: dict[str, Any] | None = None
         self._dialog_log: list[str] = []
         self._console_errors: list[str] = []
+
+    def configure(self, pace: float | None = None, site_config: dict[str, Any] | None = None) -> None:
+        if pace is not None:
+            if pace < 0:
+                raise ValueError("pace must be nonnegative")
+            self._pace_seconds = pace
+        if site_config is not None:
+            if not isinstance(site_config, dict):
+                raise ValueError("site config must be an object")
+            self._site_config = site_config
+
+    def _pace_navigation(self) -> None:
+        remaining = self._pace_seconds - (time.monotonic() - self._last_navigation)
+        if remaining > 0:
+            time.sleep(remaining)
+        self._last_navigation = time.monotonic()
+
+    def _health(self, url: str, title: str, body: str = "") -> dict[str, Any]:
+        host = urlsplit(url).hostname or ""
+        rules = self._site_config.get(host, {})
+        if not isinstance(rules, dict):
+            return {"blocked": False}
+        for field, value in (("title", title), ("text", body)):
+            patterns = rules.get(f"block_{field}", [])
+            if isinstance(patterns, str):
+                patterns = [patterns]
+            for pattern in patterns:
+                if re.search(pattern, value, re.IGNORECASE):
+                    return {"blocked": True, "block_match": {"field": field, "pattern": pattern}}
+        return {"blocked": False}
 
     def start_tor(self) -> None:
         if self.tor.socks_port == 0:
@@ -501,11 +535,19 @@ class TorBrowserController:
             res["dialogs"] = dlgs
         if errs:
             res["console_errors"] = errs[-5:]
+        if self._site_config:
+            try:
+                body = str(_extract_remote_val(self._call_fn("function(){ return document.body?.innerText.slice(0, 20000) || ''; }")))
+            except Exception:
+                body = ""
+            res.update(self._health(res["url"], res["title"], body))
+            if res["blocked"]:
+                res.update(ok=False, error="Blocked page matched site configuration")
         return res
 
     # --- Public Commands ---
 
-    def status(self) -> dict[str, Any]:
+    def status(self, expect_title: str | None = None, expect_url: str | None = None) -> dict[str, Any]:
         tor_running = self.tor.socks_port > 0
         browser_open = self._browser_alive()
         bootstrap = "stopped"
@@ -522,8 +564,19 @@ class TorBrowserController:
                 tab_count = len(self.driver.window_handles)
             except Exception:
                 pass
+        expected = (not expect_title or expect_title in title) and (not expect_url or expect_url in url)
+        body = ""
+        if browser_open and self.driver is not None and self._site_config:
+            try:
+                body = str(_extract_remote_val(self._call_fn("function(){ return document.body?.innerText.slice(0, 20000) || ''; }")))
+            except Exception:
+                pass
+        health = self._health(url, title, body)
+        error = ("Blocked page matched site configuration" if health["blocked"] else
+                 "Current page does not match expected title/URL" if not expected else None)
         return {
-            "ok": True,
+            "ok": bool(expected and not health["blocked"]),
+            "error": error,
             "running": True,
             "session": self.session_name,
             "tor_running": tor_running,
@@ -533,15 +586,35 @@ class TorBrowserController:
             "url": url,
             "title": title,
             "tab_count": tab_count,
+            "expected": expected,
+            **health,
         }
 
     def circuit(self) -> dict[str, Any]:
         self.start_tor()
         return {"ok": True, **self.tor.circuits()}
 
-    def fetch(self, **kwargs: Any) -> dict[str, Any]:
+    def fetch(self, browser_session: bool = False, **kwargs: Any) -> dict[str, Any]:
+        if browser_session and kwargs.get("new_circuit"):
+            raise ValueError("fetch --session cannot be combined with --new-circuit")
         self.start_tor()
-        return self.tor.fetch(**kwargs)
+        self._pace_navigation()
+        if browser_session:
+            drv = self._drv()
+            origin = urlsplit(drv.current_url)
+            target = urlsplit(kwargs["url"])
+            if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
+                raise ValueError("fetch --session requires the current browser origin")
+            cookies = [c for c in drv.get_cookies() if c.get("name") and c.get("domain", "").lstrip(".") == origin.hostname]
+            headers = dict(kwargs.get("headers") or {})
+            headers["Cookie"] = "; ".join(f'{c["name"]}={c["value"]}' for c in cookies)
+            headers["User-Agent"] = str(_extract_remote_val(self._call_fn("function(){ return navigator.userAgent; }")))
+            kwargs.update(headers=headers, allowed_origin=f"{origin.scheme}://{origin.netloc}", browser_session=True)
+        result = self.tor.fetch(**kwargs)
+        result.update(self._health(result.get("url", ""), result.get("title", ""), result.get("text", "")))
+        if result["blocked"]:
+            result.update(ok=False, error="Blocked response matched site configuration")
+        return result
 
     def open(self, url: str, timeout: int = 90) -> dict[str, Any]:
         self._check_dialog_gate()
@@ -551,6 +624,7 @@ class TorBrowserController:
             clean = ("http://" if ".onion" in clean else "https://") + clean
 
         self.tor.clear_host_diag(clean)
+        self._pace_navigation()
         old_timeout = 90
         timed_out = False
         nav_err: str | None = None
@@ -595,6 +669,14 @@ class TorBrowserController:
         if timed_out and diag:
             msg += f" Tor: {diag}"
         out: dict[str, Any] = {"ok": True, "message": msg, "url": cur_url, "title": title}
+        try:
+            body = str(_extract_remote_val(self._call_fn("function(){ return document.body?.innerText.slice(0, 20000) || ''; }")))
+        except Exception:
+            body = ""
+        out.update(self._health(cur_url, title, body))
+        if out["blocked"]:
+            out["ok"] = False
+            out["error"] = "Blocked page matched site configuration"
         if dlgs:
             out["dialogs"] = dlgs
         if errs:
@@ -607,7 +689,10 @@ class TorBrowserController:
         max_chars: int = 6000,
         selector: str | None = None,
         viewport_only: bool = False,
+        structured: bool = False,
     ) -> dict[str, Any]:
+        if structured:
+            return self.structured_snapshot(selector=selector)
         self._check_dialog_gate()
         drv = self._drv()
         top_ctx = self._active_context()
@@ -773,9 +858,35 @@ class TorBrowserController:
             out["console_errors"] = errs[-5:]
         if hint_msg:
             out["hint"] = hint_msg
+        out.update(self._health(out["url"], out["title"], body_text))
+        if out["blocked"]:
+            out.update(ok=False, error="Blocked page matched site configuration")
         return out
 
-    def screenshot(self, path: str | None = None, full_page: bool = False, annotate: bool = False) -> dict[str, Any]:
+    def structured_snapshot(self, selector: str | None = None) -> dict[str, Any]:
+        """Machine-readable DOM inventory, independent of human snapshot truncation."""
+        script = """function(selector) {
+          const root = selector ? document.querySelector(selector) : document.documentElement;
+          if (!root) throw Error('Snapshot selector not found');
+          const elements = [root, ...root.querySelectorAll('*')].map((el) => {
+            const r = el.getBoundingClientRect();
+            return {tag: el.localName, text: (el.innerText || '').trim(),
+              title: el.getAttribute('title') || '', href: el.getAttribute('href') || '',
+              bounds: {x:r.x, y:r.y, width:r.width, height:r.height}};
+          });
+          return JSON.stringify({url:location.href, title:document.title, elements});
+        }"""
+        raw = _extract_remote_val(self._call_fn(script, arguments=[{"type": "string", "value": selector}] if selector else [{"type": "null"}]))
+        out = {"ok": True, **json.loads(raw)}
+        body = " ".join(element.get("text", "") for element in out["elements"] if element.get("tag") == "body")
+        out.update(self._health(out["url"], out["title"], body[:20000]))
+        if out["blocked"]:
+            out.update(ok=False, error="Blocked page matched site configuration")
+        return out
+
+    def screenshot(self, path: str | None = None, full_page: bool = False, annotate: bool = False, region: list[float] | None = None) -> dict[str, Any]:
+        if full_page and region:
+            raise ValueError("--full and --region cannot be combined")
         drv = self._drv()
         self.shots_dir.mkdir(parents=True, exist_ok=True)
         out_path = Path(path).expanduser().resolve() if path else (self.shots_dir / "latest.png")
@@ -821,11 +932,35 @@ class TorBrowserController:
             sz = drv.get_window_size()
             w, h = int(sz.get("width", 0)), int(sz.get("height", 0))
 
+        pixel_width = pixel_height = 0
+        if region:
+            from PIL import Image
+            with Image.open(out_path) as image:
+                if w <= 0 or h <= 0:
+                    raise RuntimeError("Cannot map CSS region without viewport size")
+                x, y, rw, rh = map(float, region)
+                if rw <= 0 or rh <= 0:
+                    raise ValueError("Region width and height must be positive")
+                sx, sy = image.width / w, image.height / h
+                box = (max(0, round(x * sx)), max(0, round(y * sy)),
+                       min(image.width, round((x + rw) * sx)), min(image.height, round((y + rh) * sy)))
+                if box[2] <= box[0] or box[3] <= box[1]:
+                    raise ValueError("Region is outside the viewport")
+                crop = image.crop(box)
+                pixel_width, pixel_height = crop.size
+                crop.save(out_path)
+        else:
+            from PIL import Image
+            with Image.open(out_path) as image:
+                pixel_width, pixel_height = image.size
+
         return {
             "ok": True,
             "path": str(out_path),
             "width": int(w),
             "height": int(h),
+            "pixel_width": pixel_width,
+            "pixel_height": pixel_height,
             "annotated": annotated,
             "url": drv.current_url,
             "title": drv.title,
@@ -909,6 +1044,7 @@ class TorBrowserController:
     ) -> dict[str, Any]:
         self._check_dialog_gate()
         drv = self._drv()
+        self._pace_navigation()
         before_probe = self._probe()
         before_handles = list(drv.window_handles)
 
@@ -1018,7 +1154,9 @@ class TorBrowserController:
             actions.append({"type": "keyUp", "value": k})
         drv.input.perform_actions(context=ctx, actions=[{"type": "key", "id": "kbd", "actions": actions}])
 
-    def fill(self, ref: str, text: str, submit: bool = False, clear: bool = True) -> dict[str, Any]:
+    def fill(self, ref: str, text: str, submit: bool = False, clear: bool = True, button: str | None = None) -> dict[str, Any]:
+        if submit and button:
+            raise ValueError("Use either --submit or --button")
         self._check_dialog_gate()
         drv = self._drv()
         clean, info = self._resolve_ref(ref)
@@ -1120,7 +1258,12 @@ class TorBrowserController:
             actual = _extract_remote_val(self._call_fn(VALUE_JS, context=ctx, this_shared_id=sid))
 
         if submit:
+            self._pace_navigation()
             self._send_bidi_chord(ctx, [Keys.RETURN])
+
+        if button:
+            clicked = self.click(button)
+            return {"ok": clicked["ok"], "message": f"Filled @{clean}, clicked {button}: {clicked['message']}", **{k: v for k, v in clicked.items() if k not in ("ok", "message")}}
 
         out = self._classify_outcome(before_probe, before_handles)
         shown = f"<{len(text)} chars, hidden>" if itype == "password" else json.dumps(text, ensure_ascii=False)
@@ -1252,7 +1395,7 @@ class TorBrowserController:
             self._pending_dialog = None
         return {"ok": True, "message": f"Dialog {'accepted' if accept else 'dismissed'}."}
 
-    def eval_js(self, expr: str) -> dict[str, Any]:
+    def eval_js(self, expr: str, retry_safe: bool = False) -> dict[str, Any]:
         self._check_dialog_gate()
         # Try as expression first; fall back to function body if it uses statements/return
         used_body = False
@@ -1262,13 +1405,22 @@ class TorBrowserController:
                     f"function(){{ const __r = ({expr}); return __r === undefined ? '__TB_UNDEFINED__' : JSON.stringify(__r); }}"
                 )
             )
-        except Exception:
-            used_body = True
-            raw = _extract_remote_val(
-                self._call_fn(
-                    f"function(){{ const __r = (function(){{ {expr} }})(); return __r === undefined ? '__TB_UNDEFINED__' : JSON.stringify(__r); }}"
-                )
-            )
+        except RuntimeError as exc:
+            if "SyntaxError" not in str(exc):
+                raise
+            if retry_safe:
+                try:
+                    raw = _extract_remote_val(self._call_fn(
+                        f"function(){{ const __r = ({expr}); return __r === undefined ? '__TB_UNDEFINED__' : JSON.stringify(__r); }}"))
+                except RuntimeError as retry_exc:
+                    if "SyntaxError" not in str(retry_exc):
+                        raise
+                    used_body = True
+            else:
+                used_body = True
+            if used_body:
+                raw = _extract_remote_val(self._call_fn(
+                    f"function(){{ const __r = (function(){{ {expr} }})(); return __r === undefined ? '__TB_UNDEFINED__' : JSON.stringify(__r); }}"))
         if raw == "__TB_UNDEFINED__":
             msg = (
                 "undefined (statement body had no `return`; add `return ...` or pass an expression)"
@@ -1282,6 +1434,7 @@ class TorBrowserController:
     def back(self) -> dict[str, Any]:
         self._check_dialog_gate()
         drv = self._drv()
+        self._pace_navigation()
         try:
             drv.back()
         except TimeoutException:
@@ -1292,6 +1445,7 @@ class TorBrowserController:
     def forward(self) -> dict[str, Any]:
         self._check_dialog_gate()
         drv = self._drv()
+        self._pace_navigation()
         try:
             drv.forward()
         except TimeoutException:
@@ -1302,6 +1456,7 @@ class TorBrowserController:
     def reload(self) -> dict[str, Any]:
         self._check_dialog_gate()
         drv = self._drv()
+        self._pace_navigation()
         try:
             drv.refresh()
         except TimeoutException:
@@ -1365,6 +1520,36 @@ class TorBrowserController:
         if clear_state:
             msg += " Cleared browser cookies/storage."
         return {"ok": True, "message": msg}
+
+    def cookies(self, action: str, path: str) -> dict[str, Any]:
+        drv = self._drv()
+        origin = urlsplit(drv.current_url)
+        if origin.scheme not in ("http", "https") or not origin.hostname:
+            raise ValueError("Open the target site before saving or restoring cookies")
+        dest = Path(path).expanduser().resolve()
+        if action == "save":
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = {"origin": f"{origin.scheme}://{origin.netloc}", "cookies": drv.get_cookies()}
+            tmp = dest.with_name(dest.name + ".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w") as file:
+                json.dump(data, file)
+            os.replace(tmp, dest)
+            return {"ok": True, "message": f"Saved {len(data['cookies'])} cookies to {dest}."}
+        if action == "restore":
+            data = json.loads(dest.read_text())
+            if data.get("origin") != f"{origin.scheme}://{origin.netloc}":
+                raise ValueError("Cookie file origin does not match the current page")
+            count = 0
+            for cookie in data.get("cookies", []):
+                domain = cookie.get("domain", "").lstrip(".")
+                if domain != origin.hostname:
+                    raise ValueError(f"Cookie domain {domain!r} does not match current host")
+                drv.add_cookie(cookie)
+                count += 1
+            return {"ok": True, "message": f"Restored {count} cookies. Reload to test the session."}
+        raise ValueError("Unknown cookies action")
 
     def _close_browser_only(self) -> None:
         if self.driver is not None:
