@@ -24,10 +24,12 @@ struct Capture {
 
 @main struct WindowRecorder {
     static func find(_ windows: [SCWindow], owner: String) -> SCWindow? {
-        windows.first {
-            $0.owningApplication?.applicationName == owner &&
-            (owner == "Terminal" ? ($0.title ?? "").contains("π") : !($0.title ?? "").isEmpty)
+        let candidates = windows.filter { $0.owningApplication?.applicationName == owner && $0.frame.width >= 400 }
+        if owner == "Terminal" {
+            return candidates.first { ($0.title ?? "").contains("π") }
         }
+        return candidates.first { $0.isOnScreen && !($0.title ?? "").isEmpty }
+            ?? candidates.first { !($0.title ?? "").isEmpty }
     }
 
     static func make(_ window: SCWindow, path: String, delegate: RecordingEvents) async throws -> Capture {
