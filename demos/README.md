@@ -11,11 +11,14 @@ Install `uv`, `ffmpeg`, and the Tor Browser CLI first. Set `OPENAI_API_KEY` or
 vision model. The demo scripts also accept a local key file at
 `~/.config/conversation-coach/openai.key` when no environment setting is given.
 
-For a two-window macOS recording, run
-`uv run --with pillow --no-project python demos/record_current_windows.py`.
-It captures a Pi Terminal window and a visible Tor Browser window, following
-new window IDs after browser restarts. The output MP4 and window log are
-written beside the script. Stop with Ctrl+C to finalize the MP4.
+For a smooth two-window macOS recording, run
+`python3 demos/record_windows_native.py --output-dir /path/to/recordings`.
+It uses ScreenCaptureKit to capture the Pi Terminal and Tor Browser windows
+independently at up to 60 fps, follows a replacement Tor window after a
+browser restart, and combines both tracks into a 60 fps MP4 after you stop
+it with Ctrl+C. It also retains the two source MOV files for editing.
+Use `--seconds 5` for a short verification recording before a demo. The
+older `record_current_windows.py` is a 1 fps fallback only.
 
 Review and redact the resulting recording before sharing it: Terminal may
 display account details or other private data during an agent run.
